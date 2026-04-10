@@ -4,13 +4,14 @@
 #include <QMainWindow>
 #include <QTextEdit>
 #include <QListWidget>
-#include <QTreeView>
-#include <QFileSystemModel>
 #include <QProgressBar>
 #include <QLabel>
 #include <QPushButton>
 #include <QLineEdit>
 #include <QSystemTrayIcon>
+#include <QMap>
+#include <QPair>
+#include <QTextBrowser>
 #include "NetworkManager.h"
 #include "FileServer.h"
 #include "FileClient.h"
@@ -25,19 +26,17 @@ public:
 
 private slots:
     void sendChatMessage();
-    void sendPrivateMessage();
+    void attachFile();
+    void shareUrl();
     void sendCodeSnippet();
-    void sendFileToUser();
-    void sendFolderToUser();
-    void onFileBrowserDoubleClicked(const QModelIndex &index);
-    void onUserListItemDoubleClicked(QListWidgetItem *item);
+    void onConversationSelected(QListWidgetItem *current, QListWidgetItem *previous);
     void openReceivedFilesFolder();
     void setUsername();
 
     // Network slots
     void onUserDiscovered(const QString &username, const QString &ip);
     void onUserRemoved(const QString &ip);
-    void onMessageReceived(const QString &sender, const QString &content, const QString &type);
+    void onMessageReceived(const QString &sender, const QString &target, const QString &content, const QString &type);
     void onConnectionStatusChanged(const QString &ip, bool connected);
     void onFileTransferRequest(const QString &sender, const QString &fileName, qint64 size);
     void onFileReceived(const QString &fileName);
@@ -49,10 +48,27 @@ private slots:
 
 private:
     void setupUi();
-    void appendChatMessage(const QString &sender, const QString &msg, bool isCode = false);
-    QString getSelectedUserIp() const;
+    void applyStyles();
+void appendChatMessage(const QString &sender, const QString &msg, bool isCode = false, bool isSelf = false, bool showSender = true);
+    void appendFileAttachment(const QString &fileName, qint64 size, bool isSelf = false);
+    void appendUrlAttachment(const QString &url, const QString &description, bool isSelf = false);
     void showTrayNotification(const QString &title, const QString &message);
-    void updateUserListStatus(const QString &ip, bool online);
+
+    // Conversation management
+    enum ConversationType { TeamChat, PrivateChat };
+    struct Conversation {
+        ConversationType type;
+        QString name;
+        QString targetIp;
+    };
+
+    void addConversation(const Conversation &conv);
+    void switchToConversation(const QString &identifier);
+    void loadChatHistory(const QString &identifier);
+    void saveChatMessage(const QString &identifier, const QString &sender, const QString &message);
+    void updateUserStatus(const QString &ip, bool online);
+    QString getUsernameFromIp(const QString &ip) const;
+    void addMessageToConversation(const QString &identifier, const QString &sender, const QString &content, bool isCode = false);
 
     NetworkManager *netManager;
     FileServer *fileServer;
@@ -60,25 +76,32 @@ private:
     QSystemTrayIcon *trayIcon;
 
     // UI Elements
-    QListWidget *userList;
-    QTextEdit *chatDisplay;
+    QListWidget *conversationList;
+    QTextBrowser *chatDisplay;
     QTextEdit *messageInput;
-    QTreeView *fileBrowser;
-    QFileSystemModel *fileModel;
     QProgressBar *progressBar;
     QLabel *statusLabel;
-    QPushButton *sendToAllButton;
-    QPushButton *sendPrivateButton;
-    QPushButton *sendCodeButton;
-    QPushButton *sendFileButton;
-    QPushButton *sendFolderButton;
+    QLabel *chatTitle;
+    QLabel *chatSubtitle;
+    QPushButton *sendButton;
+    QPushButton *attachButton;
+    QPushButton *urlButton;
+    QPushButton *codeButton;
+    QPushButton *emojiButton;
     QPushButton *openFolderButton;
     QPushButton *setUsernameButton;
     QLineEdit *usernameEdit;
     QLabel *localUserLabel;
 
     QString myUsername;
-    QMap<QString, QListWidgetItem*> userItems;
+    QList<Conversation> conversations;
+    Conversation *currentConversation;
+    QMap<QString, QList<QPair<QString, QString>>> chatHistory; // identifier -> list of (sender, message)
+    QMap<QString, QListWidgetItem*> conversationItems;
+    QMap<QString, QString> knownUsers;
+    QMap<QString, QString> usernameToIp;
+    QMap<QString, bool> userOnlineStatus;
+    QMap<QString, int> unreadCounts;
 };
 
 #endif // MAINWINDOW_H

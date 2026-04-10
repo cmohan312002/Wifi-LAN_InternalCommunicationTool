@@ -3,6 +3,7 @@
 #include <QDataStream>
 #include <QNetworkInterface>
 #include <QDebug>
+#include<QDateTime>
 
 const QString NetworkManager::MULTICAST_GROUP = QStringLiteral("239.255.43.21");
 
@@ -19,7 +20,10 @@ NetworkManager::NetworkManager(QObject *parent)
         qDebug() << "FATAL: Failed to bind UDP socket:" << udpSocket->errorString();
         return;
     }
-
+    cleanupTimer = new QTimer(this);
+    cleanupTimer->setInterval(5000);
+    connect(cleanupTimer, &QTimer::timeout, this, &NetworkManager::cleanupStaleUsers);
+    cleanupTimer->start();
     QNetworkInterface activeInterface = getActiveMulticastInterface();
     if (activeInterface.isValid()) {
         qDebug() << "Using network interface:" << activeInterface.humanReadableName();
@@ -79,7 +83,6 @@ QNetworkInterface NetworkManager::getActiveMulticastInterface() const
             continue;
         }
 
-        // Prefer Ethernet
         if (name.startsWith("eth") || name.startsWith("en") ||
             hrName.contains("ethernet") || hrName.contains("realtek") ||
             hrName.contains("intel") || hrName.contains("broadcom")) {
@@ -117,6 +120,7 @@ QNetworkInterface NetworkManager::getActiveMulticastInterface() const
 bool NetworkManager::shouldConnectTo(const QString &ipAddress) const
 {
     QNetworkInterface iface = getActiveMulticastInterface();
+    if (!iface.isValid()) return true;
     QHostAddress ourAddr;
     for (const QNetworkAddressEntry &entry : iface.addressEntries()) {
         if (entry.ip().protocol() == QAbstractSocket::IPv4Protocol) {
@@ -124,6 +128,7 @@ bool NetworkManager::shouldConnectTo(const QString &ipAddress) const
             break;
         }
     }
+    if (ourAddr.isNull()) return true;
     QString ourIp = ourAddr.toString();
     return ourIp < ipAddress;
 }
@@ -178,12 +183,18 @@ void NetworkManager::processMulticastDatagram(const QByteArray &data, const QHos
     if (ip == "127.0.0.1" || username == myUsername)
         return;
 
-    if (type == "HELLO") {
+    // Update last seen time
+    lastSeen[ip] = QDateTime::currentDateTime();
+
+    if (type == "HELLO" || type == "Hi") {
+        // If user was previously offline, this will bring them back online
         addKnownUser(username, ip);
         connectToPeer(ip);
+        emit userDiscovered(username, ip);  // Ensure UI updates to online
     } else if (type == "BYE") {
-        knownUsers.remove(ip);
+        // User explicitly leaving – keep in list but mark offline
         emit userRemoved(ip);
+        lastSeen[ip] = QDateTime::fromSecsSinceEpoch(0);
     }
 }
 
@@ -250,13 +261,11 @@ void NetworkManager::processTcpData(QTcpSocket *socket)
     in.setVersion(QDataStream::Qt_5_12);
 
     while (socket->bytesAvailable() > 0) {
-        QString type, sender;
-        in >> type >> sender;
+        QString type, sender, target, content;
+        in >> type >> sender >> target >> content;
 
         if (type == "MSG" || type == "CODE") {
-            QString content;
-            in >> content;
-            emit messageReceived(sender, content, type);
+            emit messageReceived(sender, target, content, type);
         } else if (type == "FILE_HEADER") {
             QString fileName;
             qint64 fileSize;
@@ -280,11 +289,19 @@ void NetworkManager::sendMessageToAll(const QString &message, const QString &typ
 {
     QByteArray data;
     QDataStream stream(&data, QIODevice::WriteOnly);
-    stream << type << myUsername << message;
+    stream << type << myUsername << QString("TEAM") << message;
     for (QTcpSocket *s : tcpSockets.values()) {
         if (s->state() == QAbstractSocket::ConnectedState)
             s->write(data);
     }
+}
+
+void NetworkManager::sendPrivateMessage(const QString &ipAddress, const QString &message, const QString &type)
+{
+    QByteArray data;
+    QDataStream stream(&data, QIODevice::WriteOnly);
+    stream << type << myUsername << ipAddress << message;
+    sendDataToUser(ipAddress, data);
 }
 
 void NetworkManager::sendDataToUser(const QString &ipAddress, const QByteArray &data)
@@ -295,12 +312,29 @@ void NetworkManager::sendDataToUser(const QString &ipAddress, const QByteArray &
             s->write(data);
     }
 }
-
+void NetworkManager::cleanupStaleUsers()
+{
+    QDateTime now = QDateTime::currentDateTime();
+    for (auto it = lastSeen.begin(); it != lastSeen.end(); ++it) {
+        if (it.value().secsTo(now) > USER_TIMEOUT_SECS) {
+            QString ip = it.key();
+            // Mark as offline by emitting userRemoved (UI will update indicator)
+            emit userRemoved(ip);
+            // Update lastSeen to a very old time so it stays stale
+            lastSeen[ip] = QDateTime::fromSecsSinceEpoch(0);
+            qDebug() << "User offline (timeout):" << ip;
+        }
+    }
+}
 QStringList NetworkManager::getOnlineUsers() const
 {
     QStringList list;
+    QDateTime now = QDateTime::currentDateTime();
     for (auto it = knownUsers.begin(); it != knownUsers.end(); ++it) {
-        list << QString("%1 (%2)").arg(it.value(), it.key());
+        QString ip = it.key();
+        if (lastSeen.contains(ip) && lastSeen[ip].secsTo(now) < USER_TIMEOUT_SECS) {
+            list << QString("%1 (%2)").arg(it.value(), ip);
+        }
     }
     return list;
 }

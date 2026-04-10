@@ -20,13 +20,14 @@ public:
     void startDiscovery();
     void stopDiscovery();
     void sendMessageToAll(const QString &message, const QString &type = "MSG");
+    void sendPrivateMessage(const QString &ipAddress, const QString &message, const QString &type = "MSG");
     void sendDataToUser(const QString &ipAddress, const QByteArray &data);
     QStringList getOnlineUsers() const;
 
 signals:
     void userDiscovered(const QString &username, const QString &ipAddress);
     void userRemoved(const QString &ipAddress);
-    void messageReceived(const QString &sender, const QString &message, const QString &type);
+    void messageReceived(const QString &sender, const QString &target, const QString &message, const QString &type);
     void fileTransferRequest(const QString &sender, const QString &fileName, qint64 size);
     void connectionStatusChanged(const QString &ip, bool connected);
 
@@ -38,6 +39,11 @@ private slots:
     void onAnnounceTimer();
 
 private:
+    QMap<QString, QDateTime> lastSeen;   // IP -> last seen time
+    QTimer *cleanupTimer;
+    void cleanupStaleUsers();
+    static constexpr int USER_TIMEOUT_SECS = 15;
+
     void processMulticastDatagram(const QByteArray &data, const QHostAddress &sender);
     void processTcpData(QTcpSocket *socket);
     void sendMulticast(const QString &type);
