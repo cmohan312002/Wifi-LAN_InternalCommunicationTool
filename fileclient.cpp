@@ -2,6 +2,7 @@
 #include <QDataStream>
 #include <QFileInfo>
 #include <QDir>
+#include <QTimer>
 #include <QDebug>
 
 FileClient::FileClient(QObject *parent)
@@ -25,9 +26,8 @@ void FileClient::sendFile(const QString &host, const QString &filePath)
 
 void FileClient::sendFolder(const QString &host, const QString &folderPath)
 {
-    // For simplicity, we send folder as is (not zipped)
-    // In production, you might want to zip first
-    startFileTransfer(host, folderPath);
+    Q_UNUSED(folderPath)
+    emit errorOccurred("Folder sending not implemented. Please zip first.");
 }
 
 void FileClient::startFileTransfer(const QString &host, const QString &path)
@@ -37,7 +37,6 @@ void FileClient::startFileTransfer(const QString &host, const QString &path)
         emit errorOccurred("File does not exist: " + path);
         return;
     }
-
     if (info.isDir()) {
         emit errorOccurred("Folder sending not implemented. Please zip first.");
         return;
@@ -51,12 +50,12 @@ void FileClient::startFileTransfer(const QString &host, const QString &path)
         return;
     }
 
-    totalBytes = currentFile->size();
-    bytesWritten = 0;
-    currentFilePath = path;
+    totalBytes       = currentFile->size();
+    bytesWritten     = 0;
+    currentFilePath  = path;
 
     socket = new QTcpSocket(this);
-    connect(socket, &QTcpSocket::connected, this, &FileClient::onConnected);
+    connect(socket, &QTcpSocket::connected,    this, &FileClient::onConnected);
     connect(socket, &QTcpSocket::bytesWritten, this, &FileClient::onBytesWritten);
     connect(socket, &QTcpSocket::disconnected, this, &FileClient::onDisconnected);
 
@@ -65,24 +64,52 @@ void FileClient::startFileTransfer(const QString &host, const QString &path)
 
 void FileClient::onConnected()
 {
-    QByteArray header;
-    QDataStream stream(&header, QIODevice::WriteOnly);
-    stream << QString("FILE_HEADER") << myUsername << QFileInfo(currentFilePath).fileName() << totalBytes;
-    socket->write(header);
+    // FIX: build header payload first, then prefix it with its own length.
+    // FileServer reads [quint32 headerLen][header bytes] then raw file data.
+    QByteArray headerPayload;
+    {
+        QDataStream hs(&headerPayload, QIODevice::WriteOnly);
+        hs.setVersion(QDataStream::Qt_5_12);
+        hs << QString("FILE_HEADER")
+           << myUsername
+           << QFileInfo(currentFilePath).fileName()
+           << totalBytes;
+    }
+
+    QByteArray frame;
+    {
+        QDataStream fs(&frame, QIODevice::WriteOnly);
+        fs.setVersion(QDataStream::Qt_5_12);
+        fs << static_cast<quint32>(headerPayload.size());
+    }
+    frame += headerPayload;
+
+    socket->write(frame);
     socket->flush();
 
+    // Send file data immediately after — server buffers everything
     sendNextChunk();
 }
 
 void FileClient::sendNextChunk()
 {
-    if (!currentFile || bytesWritten >= totalBytes) {
+    if (!currentFile || !socket) return;
+
+    if (bytesWritten >= totalBytes) {
+        currentFile->close();
+        currentFile->deleteLater();
+        currentFile = nullptr;
+        emit transferComplete();
         socket->disconnectFromHost();
         return;
     }
 
-    QByteArray chunk = currentFile->read(65536);
+    QByteArray chunk = currentFile->read(65536);   // 64 KB chunks
     if (chunk.isEmpty()) {
+        currentFile->close();
+        currentFile->deleteLater();
+        currentFile = nullptr;
+        emit transferComplete();
         socket->disconnectFromHost();
         return;
     }
@@ -91,9 +118,9 @@ void FileClient::sendNextChunk()
     bytesWritten += chunk.size();
     emit transferProgress(bytesWritten, totalBytes);
 
-    if (bytesWritten < totalBytes) {
+    if (bytesWritten < totalBytes)
         QTimer::singleShot(0, this, &FileClient::sendNextChunk);
-    } else {
+    else {
         currentFile->close();
         currentFile->deleteLater();
         currentFile = nullptr;
@@ -105,7 +132,6 @@ void FileClient::sendNextChunk()
 void FileClient::onBytesWritten(qint64 bytes)
 {
     Q_UNUSED(bytes)
-    // Progress already emitted in sendNextChunk
 }
 
 void FileClient::onDisconnected()
@@ -115,6 +141,8 @@ void FileClient::onDisconnected()
         currentFile->deleteLater();
         currentFile = nullptr;
     }
-    socket->deleteLater();
-    socket = nullptr;
+    if (socket) {
+        socket->deleteLater();
+        socket = nullptr;
+    }
 }

@@ -1,5 +1,4 @@
-#ifndef FILESERVER_H
-#define FILESERVER_H
+#pragma once
 
 #include <QObject>
 #include <QTcpServer>
@@ -10,18 +9,28 @@
 class FileServer : public QObject
 {
     Q_OBJECT
+
 public:
     explicit FileServer(QObject *parent = nullptr);
-    bool startServer(quint16 startPort = 17116, int maxAttempts = 5);
+
+    bool startServer(quint16 startPort = 17117, int maxAttempts = 5);
     void stopServer();
-    quint16 serverPort() const { return m_port; }
+    quint16 port() const { return m_port; }
 
 signals:
-    void fileReceived(const QString &fileName);
-    void receiveProgress(qint64 bytesReceived, qint64 totalBytes);
-    void errorOccurred(const QString &error);
     void serverStarted(quint16 port);
     void serverStartFailed(const QString &reason);
+
+    // FIX: both signals now carry sender name + sender IP for correct routing
+    // Emitted when the header arrives and transfer begins
+    void fileTransferStarted(const QString &senderName, const QString &senderIp,
+                             const QString &fileName, qint64 totalSize);
+    // Emitted when the file is fully written to disk
+    void fileReceived(const QString &senderName, const QString &senderIp,
+                      const QString &fileName);
+
+    void receiveProgress(qint64 received, qint64 total);
+    void errorOccurred(const QString &error);
 
 private slots:
     void onNewConnection();
@@ -31,11 +40,14 @@ private slots:
 private:
     void processFileData(QTcpSocket *socket);
 
-    QTcpServer *server;
-    QMap<QTcpSocket*, QFile*> pendingFiles;
-    QMap<QTcpSocket*, qint64> expectedSizes;
-    QMap<QTcpSocket*, qint64> receivedSizes;
-    quint16 m_port;
-};
+    QTcpServer               *server;
+    quint16                   m_port;
 
-#endif // FILESERVER_H
+    // Per-socket state
+    QMap<QTcpSocket*, QByteArray> socketBuffers;   // accumulation buffer
+    QMap<QTcpSocket*, QFile*>     pendingFiles;
+    QMap<QTcpSocket*, qint64>     expectedSizes;
+    QMap<QTcpSocket*, qint64>     receivedSizes;
+    QMap<QTcpSocket*, QString>    senderNames;      // FIX: track sender username
+    QMap<QTcpSocket*, QString>    senderIps;        // FIX: track sender IP
+};

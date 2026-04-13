@@ -44,6 +44,10 @@ private:
     void cleanupStaleUsers();
     static constexpr int USER_TIMEOUT_SECS = 15;
 
+
+    QHash<QTcpSocket*, QByteArray> readBuffers;  // per-socket accumulation buffer
+    void sendRawToUser(const QString &ipAddress, const QByteArray &payload);
+
     void processMulticastDatagram(const QByteArray &data, const QHostAddress &sender);
     void processTcpData(QTcpSocket *socket);
     void sendMulticast(const QString &type);
