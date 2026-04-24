@@ -4,13 +4,8 @@
 #include <QDir>
 #include <QTimer>
 #include <QDebug>
-
 FileClient::FileClient(QObject *parent)
     : QObject(parent)
-    , socket(nullptr)
-    , currentFile(nullptr)
-    , totalBytes(0)
-    , bytesWritten(0)
 {
 }
 
@@ -33,116 +28,98 @@ void FileClient::sendFolder(const QString &host, const QString &folderPath)
 void FileClient::startFileTransfer(const QString &host, const QString &path)
 {
     QFileInfo info(path);
-    if (!info.exists()) {
-        emit errorOccurred("File does not exist: " + path);
-        return;
-    }
-    if (info.isDir()) {
-        emit errorOccurred("Folder sending not implemented. Please zip first.");
-        return;
-    }
+    if (!info.exists()) return;
 
-    currentFile = new QFile(path);
-    if (!currentFile->open(QIODevice::ReadOnly)) {
-        emit errorOccurred("Cannot open file: " + path);
-        delete currentFile;
-        currentFile = nullptr;
-        return;
-    }
+    QTcpSocket *socket = new QTcpSocket(this);
+    QFile *file = new QFile(path);
 
-    totalBytes       = currentFile->size();
-    bytesWritten     = 0;
-    currentFilePath  = path;
+    if (!file->open(QIODevice::ReadOnly)) return;
 
-    socket = new QTcpSocket(this);
-    connect(socket, &QTcpSocket::connected,    this, &FileClient::onConnected);
-    connect(socket, &QTcpSocket::bytesWritten, this, &FileClient::onBytesWritten);
-    connect(socket, &QTcpSocket::disconnected, this, &FileClient::onDisconnected);
+    Transfer *t = new Transfer{
+        socket,
+        file,
+        file->size(),
+        0,
+        path
+    };
+
+    transfers[socket] = t;
+
+    connect(socket, &QTcpSocket::connected, this, [this, socket]() {
+        onConnected(socket);
+    });
+
+    connect(socket, &QTcpSocket::bytesWritten, this, [this, socket](qint64 b) {
+        onBytesWritten(socket, b);
+    });
+
+    connect(socket, &QTcpSocket::disconnected, this, [this, socket]() {
+        onDisconnected(socket);
+    });
 
     socket->connectToHost(host, 17117);
 }
-
-void FileClient::onConnected()
+void FileClient::onConnected(QTcpSocket *socket)
 {
-    // FIX: build header payload first, then prefix it with its own length.
-    // FileServer reads [quint32 headerLen][header bytes] then raw file data.
+    if (!transfers.contains(socket)) return;
+    Transfer *t = transfers[socket];
+
     QByteArray headerPayload;
-    {
-        QDataStream hs(&headerPayload, QIODevice::WriteOnly);
-        hs.setVersion(QDataStream::Qt_5_12);
-        hs << QString("FILE_HEADER")
-           << myUsername
-           << QFileInfo(currentFilePath).fileName()
-           << totalBytes;
-    }
+    QDataStream hs(&headerPayload, QIODevice::WriteOnly);
+    hs.setVersion(QDataStream::Qt_5_12);
+
+    hs << QString("FILE_HEADER")
+       << myUsername
+       << QFileInfo(t->filePath).fileName()
+       << t->totalBytes;
 
     QByteArray frame;
-    {
-        QDataStream fs(&frame, QIODevice::WriteOnly);
-        fs.setVersion(QDataStream::Qt_5_12);
-        fs << static_cast<quint32>(headerPayload.size());
-    }
+    QDataStream fs(&frame, QIODevice::WriteOnly);
+    fs.setVersion(QDataStream::Qt_5_12);
+
+    fs << static_cast<quint32>(headerPayload.size());
     frame += headerPayload;
 
     socket->write(frame);
     socket->flush();
 
-    // Send file data immediately after — server buffers everything
-    sendNextChunk();
+    sendNextChunk(socket);
 }
-
-void FileClient::sendNextChunk()
+void FileClient::sendNextChunk(QTcpSocket *socket)
 {
-    if (!currentFile || !socket) return;
+    Transfer *t = transfers[socket];
 
-    if (bytesWritten >= totalBytes) {
-        currentFile->close();
-        currentFile->deleteLater();
-        currentFile = nullptr;
+    if (t->bytesWritten >= t->totalBytes) {
+        t->file->close();
         emit transferComplete();
         socket->disconnectFromHost();
         return;
     }
 
-    QByteArray chunk = currentFile->read(65536);   // 64 KB chunks
-    if (chunk.isEmpty()) {
-        currentFile->close();
-        currentFile->deleteLater();
-        currentFile = nullptr;
-        emit transferComplete();
-        socket->disconnectFromHost();
-        return;
-    }
-
+    QByteArray chunk = t->file->read(65536);
     socket->write(chunk);
-    bytesWritten += chunk.size();
-    emit transferProgress(bytesWritten, totalBytes);
 
-    if (bytesWritten < totalBytes)
-        QTimer::singleShot(0, this, &FileClient::sendNextChunk);
-    else {
-        currentFile->close();
-        currentFile->deleteLater();
-        currentFile = nullptr;
-        emit transferComplete();
-        socket->disconnectFromHost();
-    }
+    t->bytesWritten += chunk.size();
+    emit transferProgress(t->bytesWritten, t->totalBytes);
+
+    QTimer::singleShot(0, this, [this, socket]() {
+        sendNextChunk(socket);
+    });
 }
-
-void FileClient::onBytesWritten(qint64 bytes)
+void FileClient::onBytesWritten(QTcpSocket *socket, qint64 bytes)
 {
+    Q_UNUSED(socket)
     Q_UNUSED(bytes)
 }
-
-void FileClient::onDisconnected()
+void FileClient::onDisconnected(QTcpSocket *socket)
 {
-    if (currentFile) {
-        currentFile->close();
-        currentFile->deleteLater();
-        currentFile = nullptr;
+    Transfer *t = transfers.take(socket);
+
+    if (t) {
+        t->file->close();
+        delete t->file;
+        delete t;
     }
-    if (socket) {
-        socket->deleteLater();
-        socket = nullptr;
-    }
+
+    socket->deleteLater();
 }

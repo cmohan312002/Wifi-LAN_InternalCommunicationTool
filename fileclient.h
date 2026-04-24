@@ -5,6 +5,7 @@
 #include <QTcpSocket>
 #include <QFile>
 #include <QTimer>
+#include <QMap>   // ✅ IMPORTANT
 
 class FileClient : public QObject
 {
@@ -21,19 +22,24 @@ signals:
     void errorOccurred(const QString &error);
 
 private slots:
-    void onConnected();
-    void onBytesWritten(qint64 bytes);
-    void onDisconnected();
-    void sendNextChunk();
+    void onConnected(QTcpSocket *socket);
+    void onBytesWritten(QTcpSocket *socket, qint64 bytes);
+    void onDisconnected(QTcpSocket *socket);
+    void sendNextChunk(QTcpSocket *socket);
 
 private:
+    struct Transfer {
+        QTcpSocket *socket;
+        QFile *file;
+        qint64 totalBytes;
+        qint64 bytesWritten;
+        QString filePath;
+    };
+
+    QMap<QTcpSocket*, Transfer*> transfers;
+
     void startFileTransfer(const QString &host, const QString &path);
 
-    QTcpSocket *socket;
-    QFile *currentFile;
-    qint64 totalBytes;
-    qint64 bytesWritten;
-    QString currentFilePath;
     QString myUsername;
 };
 

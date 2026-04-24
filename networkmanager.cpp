@@ -2,114 +2,140 @@
 #include <QNetworkDatagram>
 #include <QDataStream>
 #include <QNetworkInterface>
+#include <QNetworkAddressEntry>
 #include <QDebug>
 #include <QDateTime>
 
 const QString NetworkManager::MULTICAST_GROUP = QStringLiteral("239.255.43.21");
 
+// ---------------------------------------------------------------------------
+//  Normalize "::ffff:192.168.1.5" -> "192.168.1.5"
+// ---------------------------------------------------------------------------
+static QString norm(const QString &ip)
+{
+    if (ip.startsWith("::ffff:", Qt::CaseInsensitive)) return ip.mid(7);
+    return ip;
+}
+
+// ---------------------------------------------------------------------------
+//  Write length-prefixed frame: [quint32 payloadLen][payload bytes]
+// ---------------------------------------------------------------------------
+static void writeFrame(QTcpSocket *s, const QByteArray &payload)
+{
+    QByteArray frame;
+    QDataStream out(&frame, QIODevice::WriteOnly);
+    out.setVersion(QDataStream::Qt_5_12);
+    out << static_cast<quint32>(payload.size());
+    frame += payload;
+    s->write(frame);
+}
+
+// ===========================================================================
 NetworkManager::NetworkManager(QObject *parent)
     : QObject(parent)
     , udpSocket(new QUdpSocket(this))
     , tcpServer(new QTcpServer(this))
     , announceTimer(new QTimer(this))
+    , cleanupTimer(new QTimer(this))
 {
-    bool bound = udpSocket->bind(QHostAddress::AnyIPv4, MULTICAST_PORT,
-                                 QUdpSocket::ShareAddress | QUdpSocket::ReuseAddressHint);
-    if (!bound) {
-        qDebug() << "FATAL: Failed to bind UDP socket:" << udpSocket->errorString();
-        return;
-    }
+    // ---- UDP multicast ----
+    if (!udpSocket->bind(QHostAddress::AnyIPv4, UDP_PORT,
+                         QUdpSocket::ShareAddress | QUdpSocket::ReuseAddressHint))
+        qWarning() << "UDP bind failed:" << udpSocket->errorString();
 
-    cleanupTimer = new QTimer(this);
-    cleanupTimer->setInterval(5000);
-    connect(cleanupTimer, &QTimer::timeout, this, &NetworkManager::cleanupStaleUsers);
-    cleanupTimer->start();
-
-    QNetworkInterface activeInterface = getActiveMulticastInterface();
-    if (activeInterface.isValid()) {
-        udpSocket->setMulticastInterface(activeInterface);
-        if (!udpSocket->joinMulticastGroup(QHostAddress(MULTICAST_GROUP), activeInterface))
-            qDebug() << "Failed to join multicast group:" << udpSocket->errorString();
+    QNetworkInterface iface = bestInterface();
+    if (iface.isValid()) {
+        udpSocket->setMulticastInterface(iface);
+        udpSocket->setSocketOption(QAbstractSocket::MulticastTtlOption, 4);
+        if (!udpSocket->joinMulticastGroup(QHostAddress(MULTICAST_GROUP), iface))
+            qWarning() << "Multicast join failed:" << udpSocket->errorString();
     } else {
         udpSocket->joinMulticastGroup(QHostAddress(MULTICAST_GROUP));
     }
-
     connect(udpSocket, &QUdpSocket::readyRead, this, &NetworkManager::onUdpReadyRead);
-    connect(tcpServer, &QTcpServer::newConnection, this, &NetworkManager::onNewTcpConnection);
-    tcpServer->listen(QHostAddress::Any, TCP_PORT);
+
+    // ---- TCP server ----
+    if (!tcpServer->listen(QHostAddress::Any, TCP_PORT))
+        qWarning() << "TCP listen failed:" << tcpServer->errorString();
+    connect(tcpServer, &QTcpServer::newConnection,
+            this, &NetworkManager::onNewTcpConnection);
 
     announceTimer->setInterval(5000);
     connect(announceTimer, &QTimer::timeout, this, &NetworkManager::onAnnounceTimer);
+
+    cleanupTimer->setInterval(5000);
+    connect(cleanupTimer, &QTimer::timeout, this, &NetworkManager::cleanupStaleUsers);
+    cleanupTimer->start();
 }
 
 NetworkManager::~NetworkManager()
 {
+    announceTimer->stop();
+    cleanupTimer->stop();
+    sendMulticast("BYE");
     udpSocket->leaveMulticastGroup(QHostAddress(MULTICAST_GROUP));
-    for (QTcpSocket *s : tcpSockets.values())
+    for (QTcpSocket *s : peers.values()) {
+        s->disconnect();
         s->disconnectFromHost();
+    }
 }
 
-QNetworkInterface NetworkManager::getActiveMulticastInterface() const
+// ---------------------------------------------------------------------------
+//  Pick the best real physical interface (skip loopback/virtual/VPN)
+// ---------------------------------------------------------------------------
+QNetworkInterface NetworkManager::bestInterface() const
 {
-    const QList<QNetworkInterface> interfaces = QNetworkInterface::allInterfaces();
-    QNetworkInterface bestEthernet, bestWifi, fallback;
-
-    for (const QNetworkInterface &iface : interfaces) {
-        if (!iface.flags().testFlag(QNetworkInterface::IsUp) ||
-            !iface.flags().testFlag(QNetworkInterface::CanMulticast) ||
-            iface.flags().testFlag(QNetworkInterface::IsLoopBack))
+    QNetworkInterface bestEth, bestWifi, fallback;
+    for (const QNetworkInterface &iface : QNetworkInterface::allInterfaces()) {
+        auto flags = iface.flags();
+        if (!flags.testFlag(QNetworkInterface::IsUp)         ||
+            !flags.testFlag(QNetworkInterface::CanMulticast)  ||
+            flags.testFlag(QNetworkInterface::IsLoopBack))
             continue;
 
-        QString name = iface.name().toLower();
-        QString hrName = iface.humanReadableName().toLower();
-
-        if (name.contains("vmnet") || name.contains("vmware") ||
-            name.contains("virtualbox") || name.contains("vbox") ||
-            name.contains("hyper-v") || name.contains("vpn") ||
-            name.contains("tunnel") || name.contains("ppp") ||
-            hrName.contains("virtual") || hrName.contains("vmware") ||
-            hrName.contains("virtualbox") || hrName.contains("hyper-v"))
+        QString n = iface.name().toLower();
+        QString h = iface.humanReadableName().toLower();
+        if (n.contains("vmnet") || n.contains("vbox")    || n.contains("vmware") ||
+            n.contains("hyper") || n.contains("vpn")     || n.contains("tunnel") ||
+            h.contains("virtual") || h.contains("vmware") || h.contains("hyper"))
             continue;
 
-        if (name.startsWith("eth") || name.startsWith("en") ||
-            hrName.contains("ethernet") || hrName.contains("realtek") ||
-            hrName.contains("intel") || hrName.contains("broadcom")) {
-            bestEthernet = iface;
-            break;
-        }
+        bool hasV4 = false;
+        for (const auto &e : iface.addressEntries())
+            if (e.ip().protocol() == QAbstractSocket::IPv4Protocol)
+                { hasV4 = true; break; }
+        if (!hasV4) continue;
 
-        if (name.startsWith("wlan") || name.startsWith("wl") ||
-            hrName.contains("wi-fi") || hrName.contains("wireless") ||
-            hrName.contains("802.11"))
+        if ((n.startsWith("eth") || n.startsWith("en") ||
+             h.contains("ethernet") || h.contains("realtek") ||
+             h.contains("intel")    || h.contains("broadcom")) && !bestEth.isValid())
+            bestEth = iface;
+        else if ((n.startsWith("wlan") || n.startsWith("wl") ||
+                  h.contains("wi-fi") || h.contains("wireless")) && !bestWifi.isValid())
             bestWifi = iface;
-
-        if (!fallback.isValid())
+        else if (!fallback.isValid())
             fallback = iface;
     }
-
-    if (bestEthernet.isValid()) return bestEthernet;
-    if (bestWifi.isValid())     return bestWifi;
-    if (fallback.isValid())     return fallback;
-    return QNetworkInterface();
+    if (bestEth.isValid())  return bestEth;
+    if (bestWifi.isValid()) return bestWifi;
+    return fallback;
 }
 
-bool NetworkManager::shouldConnectTo(const QString &ipAddress) const
+QString NetworkManager::myIp() const
 {
-    QNetworkInterface iface = getActiveMulticastInterface();
-    if (!iface.isValid()) return true;
-
-    for (const QNetworkAddressEntry &entry : iface.addressEntries()) {
-        if (entry.ip().protocol() == QAbstractSocket::IPv4Protocol)
-            return entry.ip().toString() < ipAddress;
-    }
-    return true;
+    for (const auto &e : bestInterface().addressEntries())
+        if (e.ip().protocol() == QAbstractSocket::IPv4Protocol)
+            return e.ip().toString();
+    return QString();
 }
 
+// ===========================================================================
+//  Public API
+// ===========================================================================
 void NetworkManager::setUsername(const QString &username)
 {
     myUsername = username;
-    if (!myUsername.isEmpty())
-        startDiscovery();
+    if (!myUsername.isEmpty()) startDiscovery();
 }
 
 void NetworkManager::startDiscovery()
@@ -124,244 +150,295 @@ void NetworkManager::stopDiscovery()
     sendMulticast("BYE");
 }
 
+void NetworkManager::sendToAll(const QString &message, const QString &type)
+{
+    if (peers.isEmpty()) {
+        qDebug() << "sendToAll: no peers in map";
+        return;
+    }
+    QByteArray payload;
+    QDataStream out(&payload, QIODevice::WriteOnly);
+    out.setVersion(QDataStream::Qt_5_12);
+    out << type << myUsername << message;
+
+    for (auto it = peers.begin(); it != peers.end(); ++it) {
+        QTcpSocket *s = it.value();
+        qDebug() << "sendToAll ->" << it.key() << "state:" << s->state();
+        if (s->state() == QAbstractSocket::ConnectedState)
+            writeFrame(s, payload);
+        else
+            qDebug() << "  peer not connected yet, state=" << s->state();
+    }
+}
+
+void NetworkManager::sendRawToPeer(const QString &ip, const QByteArray &data)
+{
+    if (!peers.contains(ip)) {
+        qWarning() << "sendRawToPeer: no socket for" << ip;
+        return;
+    }
+    QTcpSocket *s = peers[ip];
+    if (s->state() == QAbstractSocket::ConnectedState)
+        writeFrame(s, data);
+    else
+        qWarning() << "sendRawToPeer: socket not connected, state=" << s->state();
+}
+
+QStringList NetworkManager::connectedPeerIps() const
+{
+    QStringList list;
+    for (auto it = peers.begin(); it != peers.end(); ++it)
+        if (it.value()->state() == QAbstractSocket::ConnectedState)
+            list << it.key();
+    return list;
+}
+
+// ===========================================================================
+//  UDP
+// ===========================================================================
 void NetworkManager::sendMulticast(const QString &type)
 {
     QByteArray data;
-    QDataStream stream(&data, QIODevice::WriteOnly);
-    stream << type << myUsername;
-    udpSocket->writeDatagram(data, QHostAddress(MULTICAST_GROUP), MULTICAST_PORT);
+    QDataStream out(&data, QIODevice::WriteOnly);
+    out.setVersion(QDataStream::Qt_5_12);
+    out << type << myUsername;
+    udpSocket->writeDatagram(data, QHostAddress(MULTICAST_GROUP), UDP_PORT);
 }
 
 void NetworkManager::onAnnounceTimer() { sendMulticast("HELLO"); }
 
 void NetworkManager::onUdpReadyRead()
 {
+    const QString self = myIp();
+
     while (udpSocket->hasPendingDatagrams()) {
-        QNetworkDatagram datagram = udpSocket->receiveDatagram();
-        processMulticastDatagram(datagram.data(), datagram.senderAddress());
+        QNetworkDatagram dg = udpSocket->receiveDatagram();
+        QString senderIp = norm(dg.senderAddress().toString());
+
+        if (senderIp == self || senderIp == "127.0.0.1") continue;
+
+        QDataStream in(dg.data());
+        in.setVersion(QDataStream::Qt_5_12);
+        QString type, username;
+        in >> type >> username;
+
+        if (username.isEmpty() || username == myUsername) continue;
+
+        lastSeen[senderIp] = QDateTime::currentDateTime();
+
+        if (type == "HELLO") {
+            bool isNew = !knownUsers.contains(senderIp);
+            knownUsers[senderIp] = username;
+
+            if (isNew) {
+                qDebug() << "New peer discovered:" << username << "@" << senderIp;
+                emit userJoined(username, senderIp);
+
+                // ---------------------------------------------------------------------------
+                //  TCP initiation rule:
+                //    The peer with the LOWER IP address string always initiates the TCP
+                //    connection.  The other peer only accepts via onNewTcpConnection.
+                //
+                //  Why this works:
+                //    Both peers discover each other via UDP at roughly the same time.
+                //    Without this rule, both call connectToPeer() simultaneously, creating
+                //    two outgoing sockets.  When each incoming connection arrives, the peers
+                //    map already has an entry for that IP, so both incoming connections get
+                //    discarded — leaving two half-open outgoing sockets and no real channel.
+                //
+                //    With the rule, exactly one side calls connectToPeer() and the other
+                //    only ever accepts.  One socket, fully connected, data flows.
+                // ---------------------------------------------------------------------------
+                if (self < senderIp) {
+                    qDebug() << "We are lower IP - initiating TCP to" << senderIp;
+                    connectToPeer(senderIp);
+                } else {
+                    qDebug() << "Peer is lower IP - sending HELLO so they connect to us";
+                    // Make sure they know about us so they call connectToPeer(our IP)
+                    sendMulticast("HELLO");
+                }
+            } else {
+                // Known peer - check if TCP socket got lost and reconnect if we're lower
+                if (!peers.contains(senderIp) && self < senderIp)
+                    connectToPeer(senderIp);
+            }
+
+        } else if (type == "BYE") {
+            if (knownUsers.contains(senderIp)) {
+                knownUsers.remove(senderIp);
+                lastSeen.remove(senderIp);
+                if (peers.contains(senderIp))
+                    peers[senderIp]->disconnectFromHost();
+                emit userLeft(senderIp);
+            }
+        }
     }
 }
 
-void NetworkManager::processMulticastDatagram(const QByteArray &data, const QHostAddress &sender)
+// ---------------------------------------------------------------------------
+//  Outgoing TCP — called only by the lower-IP peer
+// ---------------------------------------------------------------------------
+void NetworkManager::connectToPeer(const QString &ip)
 {
-    QDataStream stream(data);
-    QString type, username;
-    stream >> type >> username;
-
-    QString ip = sender.toString();
-    if (ip == "127.0.0.1" || username == myUsername) return;
-
-    lastSeen[ip] = QDateTime::currentDateTime();
-
-    if (type == "HELLO" || type == "Hi") {
-        addKnownUser(username, ip);
-        connectToPeer(ip);
-        emit userDiscovered(username, ip);
-    } else if (type == "BYE") {
-        emit userRemoved(ip);
-        lastSeen[ip] = QDateTime::fromSecsSinceEpoch(0);
-    }
-}
-
-void NetworkManager::addKnownUser(const QString &username, const QString &ipAddress)
-{
-    if (!knownUsers.contains(ipAddress) || knownUsers[ipAddress] != username) {
-        knownUsers[ipAddress] = username;
-        emit userDiscovered(username, ipAddress);
-    }
-}
-
-void NetworkManager::connectToPeer(const QString &ipAddress)
-{
-    if (tcpSockets.contains(ipAddress)) return;
-    if (!shouldConnectTo(ipAddress)) {
-        qDebug() << "Waiting for peer to connect to us:" << ipAddress;
+    if (peers.contains(ip)) {
+        qDebug() << "connectToPeer: already have socket for" << ip;
         return;
     }
 
-    QTcpSocket *socket = new QTcpSocket(this);
-    tcpSockets[ipAddress] = socket;
-    // Each socket gets its own read buffer
-    readBuffers[socket] = QByteArray();
+    qDebug() << "Creating outgoing TCP socket to" << ip;
+    QTcpSocket *s = new QTcpSocket(this);
+    peers[ip]   = s;
+    readBufs[s] = QByteArray();
 
-    connect(socket, &QTcpSocket::readyRead,    this, &NetworkManager::onTcpReadyRead);
-    connect(socket, &QTcpSocket::disconnected, this, &NetworkManager::onTcpDisconnected);
-    connect(socket, &QTcpSocket::connected, this, [this, ipAddress]() {
-        emit connectionStatusChanged(ipAddress, true);
+    connect(s, &QTcpSocket::connected, this, [this, ip]() {
+        qDebug() << "TCP connected (outgoing) to" << ip;
+        emit peerConnected(ip);
+    });
+    connect(s, &QTcpSocket::readyRead,    this, &NetworkManager::onTcpReadyRead);
+    connect(s, &QTcpSocket::disconnected, this, &NetworkManager::onTcpDisconnected);
+    connect(s, qOverload<QAbstractSocket::SocketError>(&QAbstractSocket::error), this,
+            [ip](QAbstractSocket::SocketError err) {
+        qWarning() << "TCP socket error to" << ip << ":" << err;
     });
 
-    socket->connectToHost(ipAddress, TCP_PORT);
+    s->connectToHost(ip, TCP_PORT);
 }
 
+// ---------------------------------------------------------------------------
+//  Incoming TCP — accepted by the higher-IP peer
+// ---------------------------------------------------------------------------
 void NetworkManager::onNewTcpConnection()
 {
     while (tcpServer->hasPendingConnections()) {
-        QTcpSocket *socket = tcpServer->nextPendingConnection();
-        QString ip = socket->peerAddress().toString();
+        QTcpSocket *incoming = tcpServer->nextPendingConnection();
+        QString ip = norm(incoming->peerAddress().toString());
+        qDebug() << "Incoming TCP from" << ip;
 
-        if (tcpSockets.contains(ip)) {
-            qDebug() << "Duplicate connection from" << ip << "- closing incoming.";
-            socket->disconnectFromHost();
-            socket->deleteLater();
-            continue;
+        if (peers.contains(ip)) {
+            QTcpSocket *existing = peers[ip];
+            if (existing->state() == QAbstractSocket::ConnectedState) {
+                qDebug() << "Already connected to" << ip << "- closing duplicate incoming";
+                incoming->disconnectFromHost();
+                incoming->deleteLater();
+                continue;
+            }
+            // Existing outgoing socket failed to connect - replace with accepted one
+            qDebug() << "Replacing failed outgoing socket with accepted socket for" << ip;
+            existing->disconnect();
+            existing->deleteLater();
+            readBufs.remove(existing);
+            peers.remove(ip);
         }
 
-        tcpSockets[ip] = socket;
-        readBuffers[socket] = QByteArray();
-        connect(socket, &QTcpSocket::readyRead,    this, &NetworkManager::onTcpReadyRead);
-        connect(socket, &QTcpSocket::disconnected, this, &NetworkManager::onTcpDisconnected);
-        emit connectionStatusChanged(ip, true);
+        peers[ip]          = incoming;
+        readBufs[incoming] = QByteArray();
+
+        connect(incoming, &QTcpSocket::readyRead,    this, &NetworkManager::onTcpReadyRead);
+        connect(incoming, &QTcpSocket::disconnected, this, &NetworkManager::onTcpDisconnected);
+        connect(incoming,qOverload<QAbstractSocket::SocketError>(&QAbstractSocket::error), this,
+                [ip](QAbstractSocket::SocketError err) {
+            qWarning() << "TCP error on accepted socket from" << ip << ":" << err;
+        });
+
+        emit peerConnected(ip);
+        qDebug() << "TCP peer accepted:" << ip << "| total peers:" << peers.size();
     }
 }
 
+// ===========================================================================
+//  TCP receive
+// ===========================================================================
 void NetworkManager::onTcpReadyRead()
 {
-    QTcpSocket *socket = qobject_cast<QTcpSocket*>(sender());
-    if (!socket) return;
-    processTcpData(socket);
+    QTcpSocket *s = qobject_cast<QTcpSocket*>(sender());
+    if (s) processTcpData(s);
 }
 
-// ---------------------------------------------------------------
-//  FIXED: length-prefixed framing so partial TCP packets never
-//  cause a corrupt read. Each message is written as:
-//      [quint32 totalLength][payload bytes]
-//  The payload itself is a QDataStream-serialised QByteArray.
-// ---------------------------------------------------------------
 void NetworkManager::processTcpData(QTcpSocket *socket)
 {
-    readBuffers[socket] += socket->readAll();
-    QByteArray &buf = readBuffers[socket];
-
-    // The sender's IP — needed for routing private messages
-    QString senderIp = socket->peerAddress().toString();
+    if (!readBufs.contains(socket)) readBufs[socket] = QByteArray();
+    readBufs[socket] += socket->readAll();
+    QByteArray &buf = readBufs[socket];
 
     while (true) {
-        // Need at least 4 bytes to read the frame length
         if (buf.size() < static_cast<int>(sizeof(quint32))) break;
 
-        QDataStream lenStream(buf);
-        lenStream.setVersion(QDataStream::Qt_5_12);
         quint32 frameLen = 0;
-        lenStream >> frameLen;
-
-        // Wait until the full frame has arrived
+        {
+            QDataStream ls(buf);
+            ls.setVersion(QDataStream::Qt_5_12);
+            ls >> frameLen;
+        }
+        if (frameLen > 512u * 1024u * 1024u) {
+            qWarning() << "processTcpData: bogus frame length" << frameLen << "- clearing buffer";
+            buf.clear();
+            break;
+        }
         if (buf.size() < static_cast<int>(sizeof(quint32) + frameLen)) break;
 
-        // Extract the frame payload
-        QByteArray frameData = buf.mid(sizeof(quint32), frameLen);
-        buf.remove(0, sizeof(quint32) + frameLen);
+        QByteArray frame = buf.mid(sizeof(quint32), static_cast<int>(frameLen));
+        buf.remove(0, static_cast<int>(sizeof(quint32) + frameLen));
 
-        QDataStream in(frameData);
+        QDataStream in(frame);
         in.setVersion(QDataStream::Qt_5_12);
+        QString type, senderName;
+        in >> type >> senderName;
 
-        QString type, senderName, target, content;
-        in >> type >> senderName >> target >> content;
+        qDebug() << "TCP frame: type=" << type << "from=" << senderName;
 
         if (type == "MSG" || type == "CODE") {
-            // FIX: for private messages the meaningful identifier is the
-            // sender's IP (the socket we received it on), not `target`.
-            // We pass senderIp so MainWindow can look it up in conversations.
-            QString routingId = (target == "TEAM") ? "TEAM" : senderIp;
-            emit messageReceived(senderName, routingId, content, type);
-
+            QString content;
+            in >> content;
+            emit messageReceived(senderName, content, type);
         } else if (type == "FILE_HEADER") {
-            QString fileName;
-            qint64 fileSize;
-            in >> fileName >> fileSize;
-            emit fileTransferRequest(senderName, fileName, fileSize);
+            QString senderIp = norm(socket->peerAddress().toString());
+            emit fileDataReceived(senderName, senderIp, frame);
         }
     }
 }
 
+// ===========================================================================
+//  TCP disconnect
+// ===========================================================================
 void NetworkManager::onTcpDisconnected()
 {
-    QTcpSocket *socket = qobject_cast<QTcpSocket*>(sender());
-    if (!socket) return;
+    QTcpSocket *s = qobject_cast<QTcpSocket*>(sender());
+    if (!s) return;
 
-    QString ip = socket->peerAddress().toString();
-    tcpSockets.remove(ip);
-    readBuffers.remove(socket);
-    emit connectionStatusChanged(ip, false);
-    socket->deleteLater();
-}
+    QString ip;
+    for (auto it = peers.begin(); it != peers.end(); ++it) {
+        if (it.value() == s) {
+            ip = it.key();
+            peers.erase(it);
+            break;
+        }
+    }
+    readBufs.remove(s);
+    s->deleteLater();
 
-// ---------------------------------------------------------------
-//  Helper: write a length-prefixed frame so the receiver's
-//  processTcpData can re-assemble packets correctly.
-// ---------------------------------------------------------------
-static void writeFrame(QTcpSocket *socket, const QByteArray &payload)
-{
-    QByteArray frame;
-    QDataStream out(&frame, QIODevice::WriteOnly);
-    out.setVersion(QDataStream::Qt_5_12);
-    out << static_cast<quint32>(payload.size());
-    frame += payload;
-    socket->write(frame);
-}
-
-void NetworkManager::sendMessageToAll(const QString &message, const QString &type)
-{
-    QByteArray payload;
-    QDataStream stream(&payload, QIODevice::WriteOnly);
-    stream.setVersion(QDataStream::Qt_5_12);
-    stream << type << myUsername << QString("TEAM") << message;
-
-    for (QTcpSocket *s : tcpSockets.values()) {
-        if (s->state() == QAbstractSocket::ConnectedState)
-            writeFrame(s, payload);
+    if (!ip.isEmpty()) {
+        qDebug() << "TCP disconnected:" << ip;
+        emit peerDisconnected(ip);
     }
 }
 
-void NetworkManager::sendPrivateMessage(const QString &ipAddress,
-                                        const QString &message,
-                                        const QString &type)
-{
-    QByteArray payload;
-    QDataStream stream(&payload, QIODevice::WriteOnly);
-    stream.setVersion(QDataStream::Qt_5_12);
-    // target = "PRIVATE" so receiver knows it's not a team message;
-    // routing is done by the TCP socket (sender IP), not this field.
-    stream << type << myUsername << QString("PRIVATE") << message;
-    sendRawToUser(ipAddress, payload);
-}
-
-void NetworkManager::sendDataToUser(const QString &ipAddress, const QByteArray &data)
-{
-    // Legacy path — wrap in a frame so framing is consistent
-    sendRawToUser(ipAddress, data);
-}
-
-void NetworkManager::sendRawToUser(const QString &ipAddress, const QByteArray &payload)
-{
-    if (!tcpSockets.contains(ipAddress)) {
-        qDebug() << "No TCP socket for" << ipAddress;
-        return;
-    }
-    QTcpSocket *s = tcpSockets[ipAddress];
-    if (s->state() == QAbstractSocket::ConnectedState)
-        writeFrame(s, payload);
-}
-
+// ===========================================================================
+//  Stale-user cleanup
+// ===========================================================================
 void NetworkManager::cleanupStaleUsers()
 {
     QDateTime now = QDateTime::currentDateTime();
-    for (auto it = lastSeen.begin(); it != lastSeen.end(); ++it) {
-        if (it.value().secsTo(now) > USER_TIMEOUT_SECS) {
-            QString ip = it.key();
-            emit userRemoved(ip);
-            lastSeen[ip] = QDateTime::fromSecsSinceEpoch(0);
-        }
-    }
-}
+    QStringList toRemove;
+    for (auto it = lastSeen.begin(); it != lastSeen.end(); ++it)
+        if (it.value().secsTo(now) > STALE_SECS)
+            toRemove << it.key();
 
-QStringList NetworkManager::getOnlineUsers() const
-{
-    QStringList list;
-    QDateTime now = QDateTime::currentDateTime();
-    for (auto it = knownUsers.begin(); it != knownUsers.end(); ++it) {
-        QString ip = it.key();
-        if (lastSeen.contains(ip) && lastSeen[ip].secsTo(now) < USER_TIMEOUT_SECS)
-            list << QString("%1 (%2)").arg(it.value(), ip);
+    for (const QString &ip : toRemove) {
+        qDebug() << "Stale timeout:" << knownUsers.value(ip) << "@" << ip;
+        knownUsers.remove(ip);
+        lastSeen.remove(ip);
+        if (peers.contains(ip))
+            peers[ip]->disconnectFromHost(); // triggers onTcpDisconnected
+        emit userLeft(ip);
     }
-    return list;
 }

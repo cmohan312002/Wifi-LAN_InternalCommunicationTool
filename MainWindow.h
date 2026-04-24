@@ -1,115 +1,93 @@
 #pragma once
-
 #include <QMainWindow>
 #include <QListWidget>
-#include <QTextEdit>        // changed from QTextBrowser
-#include <QPushButton>
+#include <QTextEdit>
 #include <QLabel>
+#include <QPushButton>
 #include <QProgressBar>
 #include <QSystemTrayIcon>
 #include <QMap>
-#include <QList>
+#include <QKeyEvent>
 
 #include "NetworkManager.h"
 #include "FileServer.h"
 #include "FileClient.h"
 
-enum ConversationType { TeamChat, PrivateChat };
-
-struct Conversation {
-    ConversationType type;
-    QString          name;
-    QString          targetIp;
-};
-
 class MainWindow : public QMainWindow
 {
     Q_OBJECT
-
 public:
     explicit MainWindow(QWidget *parent = nullptr);
     ~MainWindow();
 
+protected:
+    bool eventFilter(QObject *obj, QEvent *event) override;
+
 private slots:
-    // UI
+    // UI actions
     void sendChatMessage();
     void attachFile();
     void shareUrl();
     void sendCodeSnippet();
     void openReceivedFilesFolder();
-    void setUsername();
-    void onConversationSelected(QListWidgetItem *current, QListWidgetItem *previous);
+    void changeUsername();
 
-    // Network
-    void onUserDiscovered(const QString &username, const QString &ip);
-    void onUserRemoved(const QString &ip);
-    void onMessageReceived(const QString &sender, const QString &routingId,
-                           const QString &content, const QString &type);
-    void onConnectionStatusChanged(const QString &ip, bool connected);
+    // NetworkManager signals
+    void onUserJoined(const QString &username, const QString &ip);
+    void onUserLeft(const QString &ip);
+    void onPeerConnected(const QString &ip);
+    void onPeerDisconnected(const QString &ip);
+    void onMessageReceived(const QString &sender, const QString &content,
+                           const QString &type);
 
-    // File transfer — updated signatures carrying sender info
-    void onFileTransferStarted(const QString &senderName, const QString &senderIp,
+    // FileServer signals
+    void onFileTransferStarted(const QString &sender, const QString &senderIp,
                                const QString &fileName, qint64 size);
-    void onFileReceived(const QString &senderName, const QString &senderIp,
+    void onFileReceived(const QString &sender, const QString &senderIp,
                         const QString &fileName);
-    void onFileTransferProgress(qint64 sent, qint64 total);
-    void onFileTransferComplete();
-    void onFileTransferError(const QString &error);
+    void onFileTransferProgress(qint64 received, qint64 total);
     void onServerStarted(quint16 port);
     void onServerStartFailed(const QString &reason);
+
+    // FileClient signals
+    void onTransferProgress(qint64 sent, qint64 total);
+    void onTransferComplete();
+    void onTransferError(const QString &error);
 
 private:
     void setupUi();
     void applyStyles();
-
-    // Conversation helpers
-    void addConversation(const Conversation &conv);
-    void switchToConversation(const QString &identifier);
-    void loadChatHistory(const QString &identifier);
-    void saveChatMessage(const QString &identifier, const QString &sender, const QString &message);
-    void updateUserStatus(const QString &ip, bool online);
-    void addMessageToConversation(const QString &identifier, const QString &sender,
-                                  const QString &content, bool isCode);
-
-    // Display helpers
     void appendChatMessage(const QString &sender, const QString &msg,
-                           bool isCode, bool isSelf, bool showSender);
-    void appendFileAttachment(const QString &fileName, qint64 size, bool isSelf);
-    void appendUrlAttachment(const QString &url, const QString &description, bool isSelf);
+                           bool isCode, bool isSelf);
+    void appendFileCard(const QString &fileName, qint64 size, bool isSelf);
+    void appendUrlCard(const QString &url, bool isSelf);
     void scrollToBottom();
-    void showTrayNotification(const QString &title, const QString &message);
+    void updateMemberCount();
+    void showTray(const QString &title, const QString &msg);
+    void refreshMemberList();
 
-    // ---- Managers ----
-    NetworkManager    *netManager;
-    FileServer        *fileServer;
-    FileClient        *fileClient;
-    QSystemTrayIcon   *trayIcon;
+    NetworkManager  *netManager;
+    FileServer      *fileServer;
+    FileClient      *fileClient;
+    QSystemTrayIcon *trayIcon;
+    QString          myUsername;
 
-    // ---- UI widgets ----
-    QListWidget  *conversationList;
-    QTextEdit    *chatDisplay;          // QTextEdit read-only (not QTextBrowser)
+    // ip -> username for all known online members
+    QMap<QString, QString> members;
+    // ip -> true if TCP is also connected (ready to send)
+    QMap<QString, bool>    tcpReady;
+
+    // Widgets
+    QListWidget  *memberList;
+    QTextEdit    *chatDisplay;
     QTextEdit    *messageInput;
     QPushButton  *sendButton;
     QPushButton  *attachButton;
     QPushButton  *urlButton;
     QPushButton  *codeButton;
     QPushButton  *openFolderButton;
-    QPushButton  *setUsernameButton;
     QLabel       *chatTitle;
-    QLabel       *chatSubtitle;
-    QLabel       *localUserLabel;
+    QLabel       *memberCountLabel;
     QLabel       *statusLabel;
     QProgressBar *progressBar;
-
-    // ---- State ----
-    QString myUsername;
-    Conversation *currentConversation;
-
-    QList<Conversation>              conversations;
-    QMap<QString, QListWidgetItem*>  conversationItems;   // identifier → item
-    QMap<QString, QList<QPair<QString,QString>>> chatHistory;  // identifier → [(sender,msg)]
-    QMap<QString, int>               unreadCounts;
-    QMap<QString, QString>           knownUsers;          // ip → username
-    QMap<QString, QString>           usernameToIp;        // username → ip
-    QMap<QString, bool>              userOnlineStatus;    // ip → online
 };

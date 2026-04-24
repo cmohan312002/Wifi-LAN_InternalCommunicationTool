@@ -1,13 +1,13 @@
-#ifndef NETWORKMANAGER_H
-#define NETWORKMANAGER_H
-
+#pragma once
 #include <QObject>
 #include <QUdpSocket>
 #include <QTcpServer>
 #include <QTcpSocket>
-#include <QMap>
 #include <QTimer>
+#include <QMap>
+#include <QDateTime>
 #include <QNetworkInterface>
+#include <QStringList>
 
 class NetworkManager : public QObject
 {
@@ -19,53 +19,60 @@ public:
     void setUsername(const QString &username);
     void startDiscovery();
     void stopDiscovery();
-    void sendMessageToAll(const QString &message, const QString &type = "MSG");
-    void sendPrivateMessage(const QString &ipAddress, const QString &message, const QString &type = "MSG");
-    void sendDataToUser(const QString &ipAddress, const QByteArray &data);
-    QStringList getOnlineUsers() const;
+
+    // Send text/code message to all connected peers
+    void sendToAll(const QString &message, const QString &type = "MSG");
+
+    // Send raw bytes (file) to one specific peer IP
+    void sendRawToPeer(const QString &ip, const QByteArray &data);
+
+    // Returns IPs of peers that are currently in ConnectedState
+    QStringList connectedPeerIps() const;
+
+    QMap<QString, QString> onlineUsers() const { return knownUsers; }
+
+    static const quint16 UDP_PORT = 45678;
+    static const quint16 TCP_PORT = 45679;
+    static const QString MULTICAST_GROUP;
 
 signals:
-    void userDiscovered(const QString &username, const QString &ipAddress);
-    void userRemoved(const QString &ipAddress);
-    void messageReceived(const QString &sender, const QString &target, const QString &message, const QString &type);
-    void fileTransferRequest(const QString &sender, const QString &fileName, qint64 size);
-    void connectionStatusChanged(const QString &ip, bool connected);
+    void userJoined(const QString &username, const QString &ip);
+    void userLeft(const QString &ip);
+    void peerConnected(const QString &ip);
+    void peerDisconnected(const QString &ip);
+    void messageReceived(const QString &senderName, const QString &content,
+                         const QString &type);
+    // Delivers raw FILE_HEADER frame bytes — MainWindow forwards to FileServer
+    void fileDataReceived(const QString &senderName, const QString &senderIp,
+                          const QByteArray &frameData);
 
 private slots:
     void onUdpReadyRead();
+    void onAnnounceTimer();
     void onNewTcpConnection();
     void onTcpReadyRead();
     void onTcpDisconnected();
-    void onAnnounceTimer();
+    void cleanupStaleUsers();
 
 private:
-    QMap<QString, QDateTime> lastSeen;   // IP -> last seen time
-    QTimer *cleanupTimer;
-    void cleanupStaleUsers();
-    static constexpr int USER_TIMEOUT_SECS = 15;
-
-
-    QHash<QTcpSocket*, QByteArray> readBuffers;  // per-socket accumulation buffer
-    void sendRawToUser(const QString &ipAddress, const QByteArray &payload);
-
-    void processMulticastDatagram(const QByteArray &data, const QHostAddress &sender);
-    void processTcpData(QTcpSocket *socket);
     void sendMulticast(const QString &type);
-    void connectToPeer(const QString &ipAddress);
-    void addKnownUser(const QString &username, const QString &ipAddress);
-    QNetworkInterface getActiveMulticastInterface() const;
-    bool shouldConnectTo(const QString &ipAddress) const;
+    void connectToPeer(const QString &ip);
+    void processTcpData(QTcpSocket *socket);
+    QNetworkInterface bestInterface() const;
+    QString myIp() const;
 
-    QUdpSocket *udpSocket;
-    QTcpServer *tcpServer;
-    QMap<QString, QTcpSocket*> tcpSockets;      // IP -> Socket
-    QMap<QString, QString> knownUsers;           // IP -> Username
-    QTimer *announceTimer;
+    QUdpSocket  *udpSocket;
+    QTcpServer  *tcpServer;
+    QTimer      *announceTimer;
+    QTimer      *cleanupTimer;
+
     QString myUsername;
 
-    static const QString MULTICAST_GROUP;
-    static constexpr quint16 MULTICAST_PORT = 43801;
-    static constexpr quint16 TCP_PORT = 17116;
-};
+    QMap<QString, QTcpSocket*> peers;      // ip → socket
+    QMap<QTcpSocket*, QByteArray> readBufs;// socket → reassembly buffer
 
-#endif // NETWORKMANAGER_H
+    QMap<QString, QString>   knownUsers;   // ip → username
+    QMap<QString, QDateTime> lastSeen;     // ip → last UDP time
+
+    static const int STALE_SECS = 15;
+};
